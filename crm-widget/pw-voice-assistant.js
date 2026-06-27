@@ -68,7 +68,7 @@
    ============================================================================ */
 (function () {
   "use strict";
-  if (window.__pwVoiceVersion >= 23) return; window.__pwVoiceVersion = 23;
+  if (window.__pwVoiceVersion >= 24) return; window.__pwVoiceVersion = 24;
   // v16: invoice-number lookups ("total due of invoice 1101284") route to the cross-client engine.
   // v15: recommendations are now LLM-generated from live schema/client context (/ai/ideas),
   // shown instantly as static rotating chips then swapped for the generated ones.
@@ -505,6 +505,7 @@
       toggle.onclick = function () { showing = !showing; chart.style.display = showing ? "block" : "none"; t.style.display = showing ? "none" : "table"; toggle.textContent = showing ? "📋 Table" : "📊 Chart"; scrollThread(); };
       wrap.appendChild(toggle); wrap.appendChild(chart);
     }
+    try { if (panel) panel.classList.add("pw-va--rich"); } catch (e) {} // grow the box to fit tables/charts
     return wrap;
   }
   function reply(say, after, rows) {
@@ -588,7 +589,10 @@
       ".pw-va__barlabel{flex:0 0 96px;text-align:right;color:var(--pw-text-2,#555);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}" +
       ".pw-va__bartrack{flex:1;background:var(--pw-accent-soft,#f1f0ec);border-radius:4px;height:16px;}" +
       ".pw-va__bar{height:16px;background:var(--pw-accent,#2c5cc5);border-radius:4px;min-width:2px;}" +
-      ".pw-va__barval{flex:0 0 auto;font-variant-numeric:tabular-nums;color:var(--pw-text,#222);}";
+      ".pw-va__barval{flex:0 0 auto;font-variant-numeric:tabular-nums;color:var(--pw-text,#222);}" +
+      // auto-grow: once a table/chart appears the panel widens + gets taller (stays compact for plain text)
+      ".pw-va__panel.pw-va--rich{width:620px;max-width:calc(100vw - 24px);}" +
+      ".pw-va__panel.pw-va--rich.pw-va--open{height:680px;max-height:calc(100vh - 90px);}";
     document.head.appendChild(s);
   }
   function buildUI() {
