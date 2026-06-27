@@ -1,0 +1,14 @@
+[Unit]
+Description=Plan Wise semantic reindex (rebuild clients + service-history vector index)
+After=network.target
+
+[Service]
+Type=oneshot
+Environment=DB_CONN_FILE=/etc/rbkdemo/appsettings.env
+Environment=OLLAMA_URL=http://71.251.218.102:11434
+Environment=EMBED_MODEL=bge-m3
+Environment=INDEX_FILE=/opt/pw-ai/index/cards.json
+WorkingDirectory=/opt/pw-ai/indexer
+ExecStart=/usr/local/bin/node build.js
+User=root
+Nice=10

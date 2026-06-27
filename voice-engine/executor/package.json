@@ -1,0 +1,8 @@
+{
+  "name": "pw-sql-executor",
+  "version": "1.0.0",
+  "description": "Plan Wise secure read-only SQL executor (safety boundary for the agentic data pipeline)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "mssql": "^11.0.1", "node-sql-parser": "^5.3.4" }
+}

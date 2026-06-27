@@ -1,0 +1,10 @@
+[Unit]
+Description=Rebuild Plan Wise semantic index every 30 minutes (keeps new records searchable)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

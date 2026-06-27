@@ -1,0 +1,6 @@
+{
+  "name": "pw-semantic-indexer",
+  "version": "1.0.0",
+  "main": "build.js",
+  "dependencies": { "mssql": "^11.0.1" }
+}

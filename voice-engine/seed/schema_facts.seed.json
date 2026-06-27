@@ -1,0 +1,32 @@
+[
+  {
+    "id": "sf_seed_join",
+    "scope": "join",
+    "fact": "JOIN webClients to Billing_History on Billing_History.Client_ID = webClients.ID. webClients has NO Client_ID column (its primary key is ID); Billing_History.Client_ID is the foreign key back to webClients.ID."
+  },
+  {
+    "id": "sf_seed_groupby",
+    "scope": "join",
+    "fact": "To break bills / payments / invoices down BY service type, status, state, city, or client type, JOIN Billing_History to webClients (Client_ID = ID) and GROUP BY the webClients dimension (Service_Type / Status / Client_State / Client_City / Client_Type). Billing_History.Bill_Service_Type and Bill_Amount are NULL — never group by or read them."
+  },
+  {
+    "id": "sf_seed_money",
+    "scope": "format",
+    "fact": "collected = SUM(Billing_History.Amount_Received); charged = SUM(Billing_History.Service_Amount); collection rate = collected / charged. Latest_Balance (webClients) and TOTAL_DUE (Billing_History) are varchar money like '$1,234.56' — wrap in TRY_CONVERT(money, REPLACE(REPLACE(x,'$',''),',','')) before any math."
+  },
+  {
+    "id": "sf_seed_clienttype",
+    "scope": "webClients",
+    "fact": "Residential vs commercial split is webClients.Client_Type (values: 'Residential' / 'Commercial'). To break down by residential vs commercial, GROUP BY webClients.Client_Type."
+  },
+  {
+    "id": "sf_seed_namelookup",
+    "scope": "lookup",
+    "fact": "webClients.Name is formatted 'Name -- Address'. To find a specific client by name, match WHERE Name LIKE '%<term>%' (never = exact); the wanted client may not be the first row."
+  },
+  {
+    "id": "sf_seed_policy",
+    "scope": "policy",
+    "fact": "Data covers clients, balances, billing/collections, service visits, technicians (Billing_History.Service_By), states, service types/frequency. If asked for a field that does not exist (e.g. client age/birthdate, email metrics, satisfaction), say we do not track it; never substitute another column, invent a value, or answer off-topic general-knowledge questions. Totals/rates/breakdowns BY a dimension ARE answerable via the Client_ID=ID join — do not answer 'cannot be determined' before trying it."
+  }
+]
