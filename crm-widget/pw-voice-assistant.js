@@ -68,7 +68,7 @@
    ============================================================================ */
 (function () {
   "use strict";
-  if (window.__pwVoiceVersion >= 24) return; window.__pwVoiceVersion = 24;
+  if (window.__pwVoiceVersion >= 25) return; window.__pwVoiceVersion = 25;
   // v16: invoice-number lookups ("total due of invoice 1101284") route to the cross-client engine.
   // v15: recommendations are now LLM-generated from live schema/client context (/ai/ideas),
   // shown instantly as static rotating chips then swapped for the generated ones.
@@ -455,11 +455,26 @@
     addMsg("assistant", "Hi — ask me anything about your clients and billing: balances, collections, totals, reports, or find a client by name. Type below, or tap the mic to talk.");
   }
   var threadEl, typingEl, sendBtn, lastInputVoice = false;
+  // --- session memory: persist the conversation in localStorage for 24h, then auto-expire ---
+  var chatLog = [], CHAT_KEY = "pwVaChat_v1", CHAT_TTL = 24 * 3600 * 1000, restoring = false;
+  function persistChat() { try { localStorage.setItem(CHAT_KEY, JSON.stringify({ ts: Date.now(), msgs: chatLog.slice(-120) })); } catch (e) {} }
+  function restoreChat() {
+    try {
+      var raw = localStorage.getItem(CHAT_KEY); if (!raw) return;
+      var d = JSON.parse(raw);
+      if (!d || !d.ts || (Date.now() - d.ts) > CHAT_TTL || !Array.isArray(d.msgs)) { localStorage.removeItem(CHAT_KEY); return; } // expired -> delete
+      restoring = true;
+      d.msgs.forEach(function (m) { addMsg(m.role, m.text); if (m.rows) { try { var v = renderData(m.rows); if (v && threadEl) threadEl.appendChild(v); } catch (e) {} } });
+      restoring = false; chatLog = d.msgs.slice(); scrollThread();
+    } catch (e) { restoring = false; }
+  }
   function scrollThread() { if (threadEl) threadEl.scrollTop = threadEl.scrollHeight; }
   function addMsg(role, text) {
     if (!threadEl) return null;
     var m = el("div", "pw-va__msg pw-va__msg--" + role); m.textContent = text;
-    threadEl.appendChild(m); scrollThread(); return m;
+    threadEl.appendChild(m); scrollThread();
+    if (!restoring) { chatLog.push({ role: role, text: text }); persistChat(); }
+    return m;
   }
   function setTyping(on) { if (typingEl) typingEl.style.display = on ? "flex" : "none"; scrollThread(); }
   function setStatus(s) { setTyping(!!s); }                              // transient progress -> typing indicator
@@ -510,7 +525,7 @@
   }
   function reply(say, after, rows) {
     setTyping(false); addMsg("assistant", say);
-    try { var viz = renderData(rows); if (viz && threadEl) { threadEl.appendChild(viz); scrollThread(); } } catch (e) {}
+    try { var viz = renderData(rows); if (viz && threadEl) { threadEl.appendChild(viz); scrollThread(); if (chatLog.length) { chatLog[chatLog.length - 1].rows = rows; persistChat(); } } } catch (e) {}
     if (lastInputVoice) { speak(say, after); }                           // spoke to it -> speak back
     else { if (after) { try { after(); } catch (e) {} } if (convoMode && resumeHook) resumeHook(); } // typed -> text only
   }
@@ -564,7 +579,7 @@
       ".pw-va__panel{padding:0!important;overflow:hidden;width:380px;}" +
       ".pw-va__panel.pw-va--open{display:flex!important;flex-direction:column;height:560px;max-height:calc(100vh - 120px);}" +
       ".pw-va__head{padding:12px 14px;margin:0!important;border-bottom:1px solid var(--pw-border,#e7e5df);}" +
-      ".pw-va__thread{flex:1 1 auto;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:9px;}" +
+      ".pw-va__thread{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:9px;}" +
       ".pw-va__msg{max-width:84%;padding:9px 13px;border-radius:15px;font-size:14px;line-height:1.45;white-space:pre-wrap;word-wrap:break-word;}" +
       ".pw-va__msg--user{align-self:flex-end;background:var(--pw-accent,#2c5cc5);color:#fff;border-bottom-right-radius:4px;}" +
       ".pw-va__msg--assistant{align-self:flex-start;background:var(--pw-accent-soft,#f1f0ec);color:var(--pw-text,#1a1a1a);border-bottom-left-radius:4px;}" +
@@ -607,6 +622,7 @@
     threadEl = panel.querySelector(".pw-va__thread"); typingEl = panel.querySelector(".pw-va__typing");
     inputEl = panel.querySelector(".pw-va__input"); micBtn = panel.querySelector(".pw-va__mic"); sendBtn = panel.querySelector(".pw-va__send");
     choicesEl = el("div"); // detached dummy so any legacy choicesEl clears stay harmless
+    restoreChat(); // bring back the last 24h of conversation (tables/charts included)
     function send() { var v = (inputEl.value || "").trim(); if (!v) return; inputEl.value = ""; lastInputVoice = false; handle(v); }
     sendBtn.onclick = send;
     function open() { panel.classList.add("pw-va--open"); welcome(); try { inputEl.focus(); } catch (e) {} }
