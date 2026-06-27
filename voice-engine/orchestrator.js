@@ -144,7 +144,7 @@ async function resolve(question, clientId) {
   const ans = await generate(
     "Answer the user's question in ONE short spoken sentence, using only this data. Format MONEY (amounts, balances, charges, payments) as $ with 2 decimals; format COUNTS as plain integers (NOT as money), and dates/text as-is. Do not invent values. If a money amount is null/empty say $0.00 (no charges or payments recorded); if a count is 0 say 0; never say 'unknown'.\n" +
     "Question: " + question + "\nData(JSON rows): " + sample + "\nAnswer:", { num_predict: 80 });
-  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", sql, rowCount: rows.length };
+  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", sql, rowCount: rows.length, rows: rows.slice(0, 40) };
 }
 
 // CROSS-CLIENT AGGREGATE: company-wide reports (totals, rankings, who-owes-most)
@@ -180,7 +180,7 @@ async function resolveAggregate(question) {
   const ans = await generate(
     "Answer this company-wide question in one or two short spoken sentences using only this data. Format MONEY (amounts, balances, revenue, charges) as $ with 2 decimals; format COUNTS/quantities as plain integers like '121 clients' (NOT as money). For a ranking, read the top few by name with their figures. Do not invent values. If a money total is null/empty say $0.00; if a count is 0 say 0; never say 'unknown'.\n" +
     "Question: " + question + "\nData(JSON rows): " + sample + "\nAnswer:", { num_predict: 140 });
-  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", sql, rowCount: rows.length };
+  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", sql, rowCount: rows.length, rows: rows.slice(0, 40) };
 }
 
 /* ---------- PHASE 3: deterministic analytic SKILLS. The model ONLY classifies the question into a
@@ -359,7 +359,7 @@ async function runSkill(j, question) {
   const reply = skillPhrase(j.skill, j, r.rows);
   if (!reply) return null;
   log({ ev: "skill", skill: j.skill, params: j, rows: r.rows.length });
-  return { reply: reply, skill: j.skill, sqls: [sql], rowCount: r.rows.length, deterministic: true };
+  return { reply: reply, skill: j.skill, sqls: [sql], rowCount: r.rows.length, rows: r.rows.slice(0, 40), deterministic: true };
 }
 /* ---------- PHASE 5: SKILL INDUCTION. Learned skills (validated SQL + phrasing) live in a JSON
    registry the orchestrator loads. When the agent solves a NOVEL question with a single clean SQL,
@@ -385,7 +385,7 @@ async function runDynamicSkill(skill, question) {
     "Use the EXACT category names that appear in the data — do NOT rename them or map them onto terms the user used if those terms are not literally present (e.g. if the data is grouped by service type, say the service-type names; never relabel them as 'residential' or 'commercial'). Do not invent values or categories.\n" +
     "User question: " + question + "\nData(JSON rows): " + JSON.stringify(r.rows).slice(0, 1800) + "\nReport:", { num_predict: 170 });
   log({ ev: "dynskill", name: skill.name });
-  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", skill: skill.name, sqls: [sql], dynamic: true, deterministic: true };
+  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", skill: skill.name, sqls: [sql], rows: r.rows.slice(0, 40), dynamic: true, deterministic: true };
 }
 async function distillCandidate(question, workingSqls) {
   const sqls = (Array.isArray(workingSqls) ? workingSqls : [workingSqls]).filter(Boolean);
@@ -701,7 +701,8 @@ async function analyze(question, modelOverride) {
   const ans = await generate(
     "Answer this question in one or two short spoken sentences using ONLY this computed result. Format money as $ with 2 decimals and counts as plain integers; state the comparison/trend clearly (up or down, by how much / what percent). Do not invent values.\n" +
     "Question: " + question + "\nResult(JSON): " + (JSON.stringify(sb.result) || "null").slice(0, 2000) + "\nAnswer:", { num_predict: 150 });
-  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", result: sb.result, sqls, model: am };
+  var aRows = Object.values(datasets).sort(function (a, b) { return (b ? b.length : 0) - (a ? a.length : 0); })[0];
+  return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", result: sb.result, sqls, model: am, rows: aRows ? aRows.slice(0, 40) : undefined };
 }
 
 /* ---------- PHASE B: AGENTIC LOOP. A planner takes ONE action per turn (query_sql via the
@@ -773,7 +774,8 @@ async function agent(question, modelOverride, opts) {
           logGap(question, "agent", "grounding-guard: ungrounded answer replaced (no SQL behind an assertion)");
         }
         if (!opts.skipSkill && uniq.length) distillCandidate(question, uniq).catch(() => {}); // auto-capture the gap as a candidate skill
-        return { reply: finalReply, trace, steps: trace.length, model: pm, candidateDraft: (!opts.skipSkill && uniq.length > 0) };
+        var lastRows = (dataForJs.sql.filter(s => s.rows && s.rows.length).pop() || {}).rows;
+        return { reply: finalReply, trace, steps: trace.length, model: pm, rows: lastRows ? lastRows.slice(0, 40) : undefined, candidateDraft: (!opts.skipSkill && uniq.length > 0) };
       }
       transcript += "\nACTION: FINAL\n" + act.payload + "\nVERIFIER: " + verdict.issue + " — investigate further, then give a corrected FINAL.\n";
       trace.push({ step, action: "FINAL-rejected", issue: verdict.issue }); continue;
@@ -794,7 +796,8 @@ async function agent(question, modelOverride, opts) {
   }
   forced = true;
   const fin = await generate("Based on this investigation, answer in one or two short spoken sentences; if inconclusive, say so plainly.\nQuestion: " + question + "\nEvidence(JSON): " + JSON.stringify(dataForJs).slice(0, 1600) + "\nAnswer:", { num_predict: 150 }, pm);
-  return { reply: fin.replace(/^answer:\s*/i, "").trim() || "I couldn't reach a confident answer.", trace, steps: trace.length, forced, model: pm };
+  var lastRowsF = (dataForJs.sql.filter(s => s.rows && s.rows.length).pop() || {}).rows;
+  return { reply: fin.replace(/^answer:\s*/i, "").trim() || "I couldn't reach a confident answer.", trace, steps: trace.length, forced, model: pm, rows: lastRowsF ? lastRowsF.slice(0, 40) : undefined };
 }
 
 /* ---------- semantic search over the embedded index (clients + service history) ---------- */

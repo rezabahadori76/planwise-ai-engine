@@ -68,7 +68,7 @@
    ============================================================================ */
 (function () {
   "use strict";
-  if (window.__pwVoiceVersion >= 22) return; window.__pwVoiceVersion = 22;
+  if (window.__pwVoiceVersion >= 23) return; window.__pwVoiceVersion = 23;
   // v16: invoice-number lookups ("total due of invoice 1101284") route to the cross-client engine.
   // v15: recommendations are now LLM-generated from live schema/client context (/ai/ideas),
   // shown instantly as static rotating chips then swapped for the generated ones.
@@ -313,7 +313,7 @@
     setStatus("Working out " + name + "'s numbers…");
     fetch("/ai/resolve", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: question, clientId: cid }) })
       .then(function (r) { return r.json(); })
-      .then(function (a) { reply((a && a.reply) || ("I couldn't find that for " + name + ".")); })
+      .then(function (a) { reply((a && a.reply) || ("I couldn't find that for " + name + "."), null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't reach the engine just now — please try again in a moment."); });
   }
 
@@ -344,7 +344,7 @@
     setStatus("Running the report…");
     fetch("/ai/aggregate", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
       .then(function (r) { return r.json(); })
-      .then(function (a) { reply((a && a.reply) || "I couldn't run that report."); })
+      .then(function (a) { reply((a && a.reply) || "I couldn't run that report.", null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't run that report."); });
   }
 
@@ -353,7 +353,7 @@
     setStatus("One moment…");
     fetch("/ai/skill", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
       .then(function (r) { return r.json(); })
-      .then(function (a) { if (a && a.reply) reply(a.reply); else askRouter(text); })
+      .then(function (a) { if (a && a.reply) reply(a.reply, null, a.rows); else askRouter(text); })
       .catch(function () { askRouter(text); });
   }
 
@@ -362,7 +362,7 @@
     setStatus("Crunching the numbers…");
     fetch("/ai/analyze", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
       .then(function (r) { return r.json(); })
-      .then(function (a) { reply((a && a.reply) || "I couldn't work that out."); })
+      .then(function (a) { reply((a && a.reply) || "I couldn't work that out.", null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't run that analysis."); });
   }
 
@@ -371,7 +371,7 @@
     setStatus("Digging into that — this one takes a moment…");
     fetch("/ai/agent", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
       .then(function (r) { return r.json(); })
-      .then(function (a) { reply((a && a.reply) || "I couldn't reach a clear answer on that."); })
+      .then(function (a) { reply((a && a.reply) || "I couldn't reach a clear answer on that.", null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't finish that investigation."); });
   }
 
@@ -464,8 +464,52 @@
   function setTyping(on) { if (typingEl) typingEl.style.display = on ? "flex" : "none"; scrollThread(); }
   function setStatus(s) { setTyping(!!s); }                              // transient progress -> typing indicator
   function setTranscript(s) { if (inputEl && s != null) inputEl.value = s; } // live speech fills the input box
-  function reply(say, after) {
+  // --- rich rendering: a table (+ bar-chart toggle) when the answer carries structured rows ---
+  function vIsNum(v) { return v !== null && v !== "" && v !== undefined && !isNaN(parseFloat(String(v).replace(/[$,%\s]/g, ""))); }
+  function vNum(v) { return parseFloat(String(v).replace(/[$,%\s]/g, "")) || 0; }
+  function prettyCol(c) { return String(c).replace(/_/g, " ").replace(/\b\w/g, function (m) { return m.toUpperCase(); }); }
+  function buildBarChart(rows, labelCol, numCol) {
+    var max = Math.max.apply(null, rows.map(function (r) { return Math.abs(vNum(r[numCol])); }).concat([1]));
+    var c = el("div", "pw-va__chart");
+    rows.forEach(function (r) {
+      var row = el("div", "pw-va__barrow");
+      var lab = el("span", "pw-va__barlabel"); lab.textContent = String(r[labelCol] == null ? "—" : r[labelCol]).slice(0, 22);
+      var track = el("div", "pw-va__bartrack");
+      var bar = el("div", "pw-va__bar"); bar.style.width = Math.max(2, Math.round(100 * Math.abs(vNum(r[numCol])) / max)) + "%";
+      var val = el("span", "pw-va__barval"); val.textContent = String(r[numCol]);
+      track.appendChild(bar); row.appendChild(lab); row.appendChild(track); row.appendChild(val); c.appendChild(row);
+    });
+    return c;
+  }
+  function renderData(rows) {
+    if (!rows || !rows.length || rows.length < 2) return null;       // scalars/single rows stay text-only
+    var cols = Object.keys(rows[0] || {}); if (!cols.length) return null;
+    var wrap = el("div", "pw-va__data");
+    var t = el("table", "pw-va__table");
+    var thead = el("thead"), htr = el("tr");
+    cols.forEach(function (c) { var th = el("th"); th.textContent = prettyCol(c); htr.appendChild(th); });
+    thead.appendChild(htr); t.appendChild(thead);
+    var tb = el("tbody");
+    rows.slice(0, 30).forEach(function (r) {
+      var tr = el("tr");
+      cols.forEach(function (c) { var td = el("td"); var v = r[c]; td.textContent = (v == null ? "" : String(v)); if (vIsNum(v)) td.className = "pw-va__num"; tr.appendChild(td); });
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb); wrap.appendChild(t);
+    // chart only when there's a label column + a numeric column
+    var labelCol = cols.filter(function (c) { return rows.some(function (r) { return !vIsNum(r[c]); }); })[0] || cols[0];
+    var numCol = cols.filter(function (c) { return c !== labelCol && rows.every(function (r) { return r[c] == null || vIsNum(r[c]); }); })[0];
+    if (numCol) {
+      var chart = buildBarChart(rows.slice(0, 12), labelCol, numCol); chart.style.display = "none";
+      var toggle = el("button", "pw-va__viztoggle"); toggle.textContent = "📊 Chart"; var showing = false;
+      toggle.onclick = function () { showing = !showing; chart.style.display = showing ? "block" : "none"; t.style.display = showing ? "none" : "table"; toggle.textContent = showing ? "📋 Table" : "📊 Chart"; scrollThread(); };
+      wrap.appendChild(toggle); wrap.appendChild(chart);
+    }
+    return wrap;
+  }
+  function reply(say, after, rows) {
     setTyping(false); addMsg("assistant", say);
+    try { var viz = renderData(rows); if (viz && threadEl) { threadEl.appendChild(viz); scrollThread(); } } catch (e) {}
     if (lastInputVoice) { speak(say, after); }                           // spoke to it -> speak back
     else { if (after) { try { after(); } catch (e) {} } if (convoMode && resumeHook) resumeHook(); } // typed -> text only
   }
@@ -530,7 +574,21 @@
       "@keyframes pwvaTyp{0%,60%,100%{opacity:.3;transform:translateY(0);}30%{opacity:1;transform:translateY(-3px);}}" +
       ".pw-va__row{margin:0!important;padding:10px;border-top:1px solid var(--pw-border,#e7e5df);align-items:center;}" +
       ".pw-va__send{width:38px;height:38px;flex:0 0 38px;border-radius:50%;border:none;background:var(--pw-accent,#2c5cc5);color:#fff;cursor:pointer;}" +
-      ".pw-va__mic{border-radius:50%;}";
+      ".pw-va__mic{border-radius:50%;}" +
+      // structured tables + bar charts in chat
+      ".pw-va__data{align-self:flex-start;max-width:100%;width:100%;overflow-x:auto;margin:-2px 0 2px;}" +
+      ".pw-va__table{border-collapse:collapse;font-size:12.5px;width:100%;background:#fff;border:1px solid var(--pw-border,#e7e5df);border-radius:8px;overflow:hidden;}" +
+      ".pw-va__table th{background:var(--pw-accent-soft,#f1f0ec);text-align:left;padding:6px 9px;font-weight:600;border-bottom:1px solid var(--pw-border,#e7e5df);white-space:nowrap;}" +
+      ".pw-va__table td{padding:5px 9px;border-bottom:1px solid var(--pw-border,#f0efe9);}" +
+      ".pw-va__table tr:last-child td{border-bottom:none;}" +
+      ".pw-va__table td.pw-va__num{text-align:right;font-variant-numeric:tabular-nums;}" +
+      ".pw-va__viztoggle{margin:6px 0 2px;background:none;border:1px solid var(--pw-border-2,#d8d6cf);border-radius:8px;padding:3px 9px;font-size:12px;cursor:pointer;color:var(--pw-text-2,#666);}" +
+      ".pw-va__chart{display:flex;flex-direction:column;gap:5px;padding:4px 2px;}" +
+      ".pw-va__barrow{display:flex;align-items:center;gap:8px;font-size:12px;}" +
+      ".pw-va__barlabel{flex:0 0 96px;text-align:right;color:var(--pw-text-2,#555);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}" +
+      ".pw-va__bartrack{flex:1;background:var(--pw-accent-soft,#f1f0ec);border-radius:4px;height:16px;}" +
+      ".pw-va__bar{height:16px;background:var(--pw-accent,#2c5cc5);border-radius:4px;min-width:2px;}" +
+      ".pw-va__barval{flex:0 0 auto;font-variant-numeric:tabular-nums;color:var(--pw-text,#222);}";
     document.head.appendChild(s);
   }
   function buildUI() {
