@@ -683,12 +683,13 @@ async function trySkill(question) {
 /* ---------- ANALYST: cross-client questions that need COMPUTATION (comparisons, trends,
    ratios, multi-step math). The model writes SQL (run by the validated read-only executor)
    PLUS JavaScript (run in the Docker-isolated sandbox on .102). SQL and code stay gated. ---------- */
-async function analyze(question, modelOverride) {
+async function analyze(question, modelOverride, client) {
   const sk = await trySkill(question);
   if (sk) { const v = await verifySkillAnswer(question, sk.reply, sk.skill); if (v.ok) return sk; logGap(question, sk.skill, v.why); }
   if (!SANDBOX_URL) return { reply: "Advanced analysis isn't enabled right now.", error: "no sandbox configured" };
   const am = modelOverride || ANALYST_MODEL;
   const ctx = await retrieve(question);
+  const clientCtx = client ? ("CURRENT CLIENT: the user has \"" + client.name + "\" (ID " + client.id + ") open. If the question is about 'this client' / 'them' / 'their' / names no one, filter to webClients.ID = " + client.id + " or Billing_History.Client_ID = " + client.id + "; otherwise query across all clients.\n") : "";
   const base =
     "You are a data analyst. Answer a COMPANY-WIDE question that needs computation (comparisons, trends, ratios, multi-step math). Output EXACTLY this two-part format and NOTHING else:\n" +
     "QUERIES\n" +
@@ -696,8 +697,8 @@ async function analyze(question, modelOverride) {
     "CODE\n" +
     "<a JavaScript function BODY (no function header, no code fences) that receives `data` and RETURNS a small result object; `data.datasets[name]` is the rows array from each query; `data.question` is the question>\n" +
     "Use ONLY these tables/columns:\n" + ctx.join("\n") + "\n" +
-    schemaFactsBlock() +
-    "SQL rules: each query is exactly one SELECT; no INSERT/UPDATE/DELETE/DDL; no semicolons; no UNION; no SELECT INTO; NO parameters; cross-client (no single-client filter). " +
+    schemaFactsBlock() + clientCtx +
+    "SQL rules: each query is exactly one SELECT; no INSERT/UPDATE/DELETE/DDL; no semicolons; no UNION; no SELECT INTO; NO parameters (use a literal client ID if scoping to the current client). " +
     "Latest_Balance is varchar like '$1,234.56' -> TRY_CONVERT(money, REPLACE(REPLACE(Latest_Balance,'$',''),',','')). collected=SUM(Amount_Received); charged=SUM(Service_Amount) (Bill_Amount is NULL). Month/year buckets: MONTH(Service_Date), YEAR(Service_Date). " +
     "INVOICES live in Billing_History: Invoice_Number, TOTAL_DUE (varchar money -> wrap TRY_CONVERT(money, REPLACE(REPLACE(TOTAL_DUE,'$',''),',',''))), Service_Amount, Service_Date, Invoice_Status, Client_ID. The webInvoices table is EMPTY -> NEVER query it. IMPORTANT: each query result is CAPPED to ~50 rows, so for POPULATION statistics (AVG, STDEV, COUNT, MIN, MAX) compute them IN SQL (one row, uncapped) — do NOT pull the whole table and average in JS. For outliers/anomalies, return ONLY the rows past a threshold via WHERE (e.g. WHERE TRY_CONVERT(...) > (SELECT AVG(x)+2*STDEV(x) FROM ...)); compute z-scores/ratios in JS only on already-small result sets. A RATE (collection rate = collected/charged) is a PERCENTAGE, never dollars — for a rate over time return per-period SUM(Amount_Received) AND SUM(Service_Amount), compute the ratio per period in JS, and report the change in PERCENTAGE POINTS. " +
     "Prefer returning grouped rows (e.g. one row per month) and doing the comparison in JS. " +
@@ -775,6 +776,7 @@ async function agent(question, modelOverride, opts) {
     "You are a data-analyst AGENT for a pest-control CRM. Investigate the question by taking ONE action per turn and reading its OBSERVATION, looping until you are confident, then answer.\n" +
     "Tables/columns you may use:\n" + ctx.join("\n") + "\n" +
     schemaFactsBlock() +
+    (opts.client ? ("CURRENT CLIENT: the user has \"" + opts.client.name + "\" (ID " + opts.client.id + ") open in the CRM. If the question is about 'this client', 'them', 'their', 'here', or names no specific client, SCOPE to this client — filter webClients.ID = " + opts.client.id + " or Billing_History.Client_ID = " + opts.client.id + ". For an explicitly company-wide question (all clients, totals, rankings, averages across everyone), query across all clients and ignore this.\n") : "") +
     "Output EXACTLY one action per turn, in one of these forms:\n" +
     "ACTION: SQL\n<ONE read-only T-SQL SELECT; cross-client; no params, no UNION, no DDL, no semicolons. Each result is CAPPED to ~50 rows, so compute AVG/STDEV/COUNT/MIN/MAX IN SQL and return ONLY the rows you need (e.g. outliers via WHERE x > (SELECT AVG(x)+2*STDEV(x) ...)).>\n" +
     "ACTION: JS\n<a JavaScript function BODY (no header, no fences). It receives `data`: data.sql is an array of prior SQL results as {sql, rows}; data.js is prior JS results; data.question is the question. RETURN a small object. No require/network.>\n" +
@@ -1007,9 +1009,10 @@ const server = http.createServer((req, res) => {
     let body = ""; req.on("data", c => { body += c; if (body.length > 4e3) req.destroy(); });
     req.on("end", async () => {
       try {
-        const { question, model } = JSON.parse(body || "{}");
+        const b = JSON.parse(body || "{}"); const question = b.question, model = b.model;
         if (!question) { res.statusCode = 400; return res.end(JSON.stringify({ error: "question required" })); }
-        const out = await analyze(question, model);
+        const client = (/^\d+$/.test(String(b.clientId))) ? { id: parseInt(b.clientId, 10), name: String(b.clientName || "").slice(0, 80) } : null;
+        const out = await analyze(question, model, client);
         log({ ev: "analyze", question, model: out.model, sqls: out.sqls, ok: !out.error });
         res.end(JSON.stringify(out));
       } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ reply: "Sorry, I couldn't run that analysis." })); }
@@ -1033,10 +1036,11 @@ const server = http.createServer((req, res) => {
     let body = ""; req.on("data", c => { body += c; if (body.length > 4e3) req.destroy(); });
     req.on("end", async () => {
       try {
-        const { question, model } = JSON.parse(body || "{}");
+        const b = JSON.parse(body || "{}"); const question = b.question, model = b.model;
         if (!question) { res.statusCode = 400; return res.end(JSON.stringify({ error: "question required" })); }
-        const out = await agent(question, model);
-        log({ ev: "agent", question, model: out.model, steps: out.steps, forced: !!out.forced });
+        const client = (/^\d+$/.test(String(b.clientId))) ? { id: parseInt(b.clientId, 10), name: String(b.clientName || "").slice(0, 80) } : null;
+        const out = await agent(question, model, { client: client });
+        log({ ev: "agent", question, client: client && client.id, model: out.model, steps: out.steps, forced: !!out.forced });
         res.end(JSON.stringify(out));
       } catch (e) { log({ ev: "agent-error", error: String(e && e.stack || e && e.message || e).slice(0, 400) }); res.statusCode = 500; res.end(JSON.stringify({ reply: "Sorry, the agent hit an error.", detail: String(e && e.message || e).slice(0, 200) })); }
     });

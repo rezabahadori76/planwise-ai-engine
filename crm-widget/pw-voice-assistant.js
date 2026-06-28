@@ -68,7 +68,7 @@
    ============================================================================ */
 (function () {
   "use strict";
-  if (window.__pwVoiceVersion >= 26) return; window.__pwVoiceVersion = 26;
+  if (window.__pwVoiceVersion >= 28) return; window.__pwVoiceVersion = 28;
   // v16: invoice-number lookups ("total due of invoice 1101284") route to the cross-client engine.
   // v15: recommendations are now LLM-generated from live schema/client context (/ai/ideas),
   // shown instantly as static rotating chips then swapped for the generated ones.
@@ -294,7 +294,11 @@
 
   /* ---------- STATIC COMPLEX QUESTION via the agentic /ai/resolve engine ---------- */
   async function answerData(query, full, fromRouter) {
-    if (!query) { if (fromRouter) { reply("I couldn't tell which client you meant — try naming the client."); return; } return askRouter(full || ""); }
+    if (!query) {
+      if (activeClient) return askEngine(full || "", { id: activeClient.id, text: activeClient.text }); // "their balance" with a client open -> use it
+      if (fromRouter) { reply("I couldn't tell which client you meant — name the client, or open one first."); return; }
+      return askRouter(full || "");
+    }
     setStatus("Looking up " + query + "…");
     var c = await resolveClient(query);
     // quick extractor missed (e.g. "compare sonic") -> let the LLM router re-read the request; guard against re-looping
@@ -319,6 +323,26 @@
 
   /* ---------- SEMANTIC SEARCH via the vector engine (/ai/search) ---------- */
   function shortName(n) { return (n || "").split(/\s+--?\s+|\s-\s/)[0].replace(/\s+/g, " ").trim() || n; }
+  // attach the currently-open client so the backend can scope "this client / their / them" questions
+  function withClient(o) { if (activeClient && parseInt(activeClient.id, 10) >= 0) { o.clientId = activeClient.id; o.clientName = shortName(activeClient.text); } return o; }
+  // authoritative current client from the CRM's currentManager (server session), via the existing endpoint
+  function detectCurrentClient() {
+    try {
+      fetch("/DynamicForms/GetCurrentClientName", { headers: { "X-Requested-With": "XMLHttpRequest" } })
+        .then(function (r) { return r.text(); })
+        .then(function (name) {
+          name = (name || "").replace(/^\s*"|"\s*$/g, "").trim();   // action returns a bare/quoted string
+          if (!name) { activeClient = null; return; }               // no client selected
+          fetch("/DynamicForms/GetClients?q=" + encodeURIComponent(shortName(name)) + "&page=1", { headers: { "X-Requested-With": "XMLHttpRequest" } })
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+              var res = (d && d.results) || [];
+              var hit = res.filter(function (x) { return score(name, x.text) >= 0.8; })[0] || res[0];
+              if (hit && parseInt(hit.id, 10) >= 0) activeClient = { id: parseInt(hit.id, 10), text: hit.text || name };
+            }).catch(function () {});
+        }).catch(function () {});
+    } catch (e) {}
+  }
   function askSearch(query) {
     setStatus("Searching for " + query + "…");
     fetch("/ai/search", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ query: query, topK: 5 }) })
@@ -342,7 +366,7 @@
   /* ---------- CROSS-CLIENT REPORT via /ai/aggregate ---------- */
   function askAggregate(text) {
     setStatus("Running the report…");
-    fetch("/ai/aggregate", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
+    fetch("/ai/aggregate", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify(withClient({ question: text })) })
       .then(function (r) { return r.json(); })
       .then(function (a) { reply((a && a.reply) || "I couldn't run that report.", null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't run that report."); });
@@ -351,7 +375,7 @@
   /* ---------- DETERMINISTIC SKILLS (date/time/calendar + analytics) via /ai/skill ---------- */
   function askSkill(text) {
     setStatus("One moment…");
-    fetch("/ai/skill", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
+    fetch("/ai/skill", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify(withClient({ question: text })) })
       .then(function (r) { return r.json(); })
       .then(function (a) { if (a && a.reply) reply(a.reply, null, a.rows); else askRouter(text); })
       .catch(function () { askRouter(text); });
@@ -360,7 +384,7 @@
   /* ---------- COMPUTED ANALYSIS (comparisons, trends, ratios) via /ai/analyze ---------- */
   function askAnalyze(text) {
     setStatus("Crunching the numbers…");
-    fetch("/ai/analyze", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
+    fetch("/ai/analyze", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify(withClient({ question: text })) })
       .then(function (r) { return r.json(); })
       .then(function (a) { reply((a && a.reply) || "I couldn't work that out.", null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't run that analysis."); });
@@ -369,7 +393,7 @@
   /* ---------- INVESTIGATIVE / ANOMALY questions via the agentic loop /ai/agent (slow; multi-step) ---------- */
   function askAgent(text) {
     setStatus("Digging into that — this one takes a moment…");
-    fetch("/ai/agent", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify({ question: text }) })
+    fetch("/ai/agent", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" }, body: JSON.stringify(withClient({ question: text })) })
       .then(function (r) { return r.json(); })
       .then(function (a) { reply((a && a.reply) || "I couldn't reach a clear answer on that.", null, a && a.rows); })
       .catch(function () { reply("Sorry, I couldn't finish that investigation."); });
@@ -652,9 +676,12 @@
     inputEl = panel.querySelector(".pw-va__input"); micBtn = panel.querySelector(".pw-va__mic"); sendBtn = panel.querySelector(".pw-va__send");
     choicesEl = el("div"); // detached dummy so any legacy choicesEl clears stay harmless
     restoreChat(); // bring back the last 24h of conversation (tables/charts included)
+    // pick up the CRM's currently-open client (set by switchToClient before its page reload)
+    try { var cc = JSON.parse(localStorage.getItem("pwCurClient") || "null"); if (cc && parseInt(cc.id, 10) >= 0 && (Date.now() - (cc.ts || 0) < 12 * 3600 * 1000)) activeClient = { id: parseInt(cc.id, 10), text: cc.name || ("client " + cc.id) }; } catch (e) {} // instant hint
+    detectCurrentClient(); // authoritative: ask the CRM's currentManager who's selected
     function send() { var v = (inputEl.value || "").trim(); if (!v) return; inputEl.value = ""; lastInputVoice = false; handle(v); }
     sendBtn.onclick = send;
-    function open() { panel.classList.add("pw-va--open"); welcome(); fetchSuggest(); try { inputEl.focus(); } catch (e) {} }
+    function open() { detectCurrentClient(); panel.classList.add("pw-va--open"); welcome(); fetchSuggest(); try { inputEl.focus(); } catch (e) {} }
     function close() { convoMode = false; clearChoices(); panel.classList.remove("pw-va--open"); stop(); }
     fab.onclick = function () { panel.classList.contains("pw-va--open") ? close() : open(); };
     panel.querySelector(".pw-va__x").onclick = close;
