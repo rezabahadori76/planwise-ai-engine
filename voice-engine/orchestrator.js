@@ -493,6 +493,32 @@ async function verifySkillAnswer(question, reply, skillName) {
 function logGap(question, skill, why) {
   try { fs.appendFileSync(SKILLS_DIR + "/gaps.jsonl", JSON.stringify({ question: String(question).slice(0, 200), skill, why, ts: new Date().toISOString() }) + "\n"); } catch (e) {}
 }
+// Turn an unhelpful "the result is null / no data" into a useful PARTIAL answer:
+// report what WAS found, name the specific missing/ambiguous part, and ask the user to clarify.
+async function partialAnswer(question, finalReply, dataForJs) {
+  const got = ((dataForJs && dataForJs.sql) || []).filter(s => s.rows && s.rows.length)
+    .map(s => JSON.stringify(s.rows.slice(0, 12))).join(" || ").slice(0, 1500);
+  if (!got) return finalReply; // genuinely nothing retrieved -> keep the honest refusal
+  try {
+    const r = await generate(
+      "You investigated a question and DID retrieve some data but couldn't fully answer it. Never say there is 'no data' — there is. In 2-4 short spoken sentences: (1) report the concrete figures you DID find; (2) name the SPECIFIC part you could not complete and why (a needed value wasn't available, or the request is ambiguous); (3) ask ONE short clarifying question so the user can rephrase. Money as $ with 2 decimals.\n" +
+      "Question: " + question + "\nData retrieved (JSON): " + got + "\nResponse:", { num_predict: 230 });
+    return r.replace(/^response:\s*/i, "").trim() || finalReply;
+  } catch (e) { return finalReply; }
+}
+// Single exit-gate for the agent's spoken answer: grounding guard + partial-answer rescue.
+async function finalizeReply(question, reply, dataForJs, trace) {
+  var r = String(reply || "").trim();
+  var hadSql = ranSql(trace);
+  if (makesClaim(r) && !isRefusal(r) && !hadSql) {          // assertion with no data behind it -> scope refusal
+    logGap(question, "agent", "grounding-guard: ungrounded answer replaced (no SQL behind an assertion)");
+    return "I can only answer questions about your clients and billing data, and I don't have the information to answer that.";
+  }
+  if (hadSql && /\b(null|no data|no result|couldn'?t|cannot|can'?t|inconclusive|not (?:available|enough|able)|unable|don'?t have|isn'?t enough)\b/i.test(r)) {
+    return await partialAnswer(question, r, dataForJs); // it bailed but we DO have data -> show it + clarify
+  }
+  return r;
+}
 
 /* ---------- PHASE 8: CONTINUOUS SELF-EVALUATION. Finds holes with NO human oracle, via three
    deterministic-ish checks: (1) DIFFERENTIAL — a fast skill answer must share a number with the
@@ -766,13 +792,7 @@ async function agent(question, modelOverride, opts) {
       if (verdict.ok) {
         trace.push({ step, action: "FINAL" });
         const uniq = [...new Set(trace.filter(t => t.action === "SQL" && !t.error && t.sql).map(t => t.sql))];
-        let finalReply = act.payload.trim();
-        // Inline grounding guard (reuses the Phase 8 oracle): an assertive answer with NO successful SQL
-        // behind it and no honest hedge is ungrounded/off-domain -> refuse to scope, never fabricate.
-        if (makesClaim(finalReply) && !isRefusal(finalReply) && !ranSql(trace)) {
-          finalReply = "I can only answer questions about your clients and billing data, and I don't have the information to answer that.";
-          logGap(question, "agent", "grounding-guard: ungrounded answer replaced (no SQL behind an assertion)");
-        }
+        let finalReply = await finalizeReply(question, act.payload, dataForJs, trace); // grounding guard + partial-answer rescue
         if (!opts.skipSkill && uniq.length) distillCandidate(question, uniq).catch(() => {}); // auto-capture the gap as a candidate skill
         var lastRows = (dataForJs.sql.filter(s => s.rows && s.rows.length).pop() || {}).rows;
         return { reply: finalReply, trace, steps: trace.length, model: pm, rows: lastRows ? lastRows.slice(0, 40) : undefined, candidateDraft: (!opts.skipSkill && uniq.length > 0) };
@@ -797,7 +817,8 @@ async function agent(question, modelOverride, opts) {
   forced = true;
   const fin = await generate("Based on this investigation, answer in one or two short spoken sentences; if inconclusive, say so plainly.\nQuestion: " + question + "\nEvidence(JSON): " + JSON.stringify(dataForJs).slice(0, 1600) + "\nAnswer:", { num_predict: 150 }, pm);
   var lastRowsF = (dataForJs.sql.filter(s => s.rows && s.rows.length).pop() || {}).rows;
-  return { reply: fin.replace(/^answer:\s*/i, "").trim() || "I couldn't reach a confident answer.", trace, steps: trace.length, forced, model: pm, rows: lastRowsF ? lastRowsF.slice(0, 40) : undefined };
+  const finF = await finalizeReply(question, fin.replace(/^answer:\s*/i, "").trim() || "I couldn't reach a confident answer.", dataForJs, trace);
+  return { reply: finF, trace, steps: trace.length, forced, model: pm, rows: lastRowsF ? lastRowsF.slice(0, 40) : undefined };
 }
 
 /* ---------- semantic search over the embedded index (clients + service history) ---------- */
