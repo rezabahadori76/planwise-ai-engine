@@ -68,7 +68,7 @@
    ============================================================================ */
 (function () {
   "use strict";
-  if (window.__pwVoiceVersion >= 25) return; window.__pwVoiceVersion = 25;
+  if (window.__pwVoiceVersion >= 26) return; window.__pwVoiceVersion = 26;
   // v16: invoice-number lookups ("total due of invoice 1101284") route to the cross-client engine.
   // v15: recommendations are now LLM-generated from live schema/client context (/ai/ideas),
   // shown instantly as static rotating chips then swapped for the generated ones.
@@ -395,6 +395,7 @@
   function handle(text) {
     if (!text || !text.trim()) return;
     text = text.trim();
+    clearSuggest();          // user is acting — drop the recommended-question chips
     addMsg("user", text);   // every command/question shows as a user bubble
     // If we just offered choices, interpret this utterance as the user's PICK first.
     if (pendingChoices && pendingChoices.list && pendingChoices.list.length) {
@@ -443,12 +444,35 @@
     if (panel && panel.classList.contains("pw-va--open")) { fetchSuggest(); fetchIdeas(); }
   }
   window.PW_VA_SUGGEST = function (id, name) { setActiveClient({ id: id, text: name }); }; // app can notify us when a client opens
-  // Chat mode (v22): the voice box is now a free-form chat — no static/suggestion chips.
-  // These are kept as no-ops so existing call sites stay valid.
-  function renderSuggest() {}
-  function starters() {}
-  function fetchIdeas() {}
-  function fetchSuggest() {}
+  // Chat mode: DYNAMIC recommended questions only (LLM-generated, grounded in live schema / open
+  // client) — no static STARTER_POOL. Rendered as tappable chips pinned at the bottom of the thread.
+  function clearSuggest() { if (suggEl && suggEl.parentNode) suggEl.parentNode.removeChild(suggEl); suggEl = null; }
+  function renderSuggest(label, items, runner) {
+    if (!threadEl) return; clearSuggest(); if (!items || !items.length) return;
+    suggEl = el("div", "pw-va__suggest");
+    var h = el("div", "pw-va__suggesth"); h.textContent = label || "Recommended:"; suggEl.appendChild(h);
+    items.slice(0, 5).forEach(function (q) {
+      var b = el("button", "pw-va__suggchip"); b.textContent = q;
+      b.onclick = function () { clearSuggest(); lastInputVoice = false; runner(q); };
+      suggEl.appendChild(b);
+    });
+    threadEl.appendChild(suggEl); scrollThread();
+  }
+  function starters() {} // intentionally empty — no static questions
+  function fetchIdeas() {
+    if (!panel || !panel.classList.contains("pw-va--open")) return;
+    fetch("/ai/ideas" + (activeClient ? "?clientId=" + activeClient.id : ""), { headers: { "X-Requested-With": "XMLHttpRequest" } })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { var list = (d && d.ideas) || []; if (list.length) renderSuggest(activeClient ? ("Ask about " + shortName(activeClient.text) + ":") : "Recommended questions:", list, function (q) { handle(q); }); })
+      .catch(function () {});
+  }
+  function fetchSuggest() {
+    if (!activeClient) return fetchIdeas();
+    fetch("/ai/suggest?clientId=" + activeClient.id, { headers: { "X-Requested-With": "XMLHttpRequest" } })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { var s = (d && d.suggestions) || []; if (s.length) renderSuggest("Ask about " + (d.clientName || shortName(activeClient.text)) + ":", s, function (q) { askEngine(q, activeClient); }); else fetchIdeas(); })
+      .catch(function () { fetchIdeas(); });
+  }
   var WELCOMED = false;
   function welcome() {
     if (WELCOMED || !threadEl || threadEl.children.length) return; WELCOMED = true;
@@ -607,7 +631,12 @@
       ".pw-va__barval{flex:0 0 auto;font-variant-numeric:tabular-nums;color:var(--pw-text,#222);}" +
       // auto-grow: once a table/chart appears the panel widens + gets taller (stays compact for plain text)
       ".pw-va__panel.pw-va--rich{width:620px;max-width:calc(100vw - 24px);}" +
-      ".pw-va__panel.pw-va--rich.pw-va--open{height:680px;max-height:calc(100vh - 90px);}";
+      ".pw-va__panel.pw-va--rich.pw-va--open{height:680px;max-height:calc(100vh - 90px);}" +
+      // dynamic recommended-question chips (pinned at the bottom of the thread)
+      ".pw-va__suggest{align-self:stretch;display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 2px;}" +
+      ".pw-va__suggesth{width:100%;font-size:11.5px;color:var(--pw-text-2,#888);margin-bottom:1px;}" +
+      ".pw-va__suggchip{background:var(--pw-accent-soft,#f1f0ec);border:1px solid var(--pw-border-2,#d8d6cf);border-radius:14px;padding:6px 11px;font-size:12.5px;color:var(--pw-accent-active,#2c5cc5);cursor:pointer;text-align:left;}" +
+      ".pw-va__suggchip:hover{background:var(--pw-accent-mid,#dfe6f5);}";
     document.head.appendChild(s);
   }
   function buildUI() {
@@ -625,7 +654,7 @@
     restoreChat(); // bring back the last 24h of conversation (tables/charts included)
     function send() { var v = (inputEl.value || "").trim(); if (!v) return; inputEl.value = ""; lastInputVoice = false; handle(v); }
     sendBtn.onclick = send;
-    function open() { panel.classList.add("pw-va--open"); welcome(); try { inputEl.focus(); } catch (e) {} }
+    function open() { panel.classList.add("pw-va--open"); welcome(); fetchSuggest(); try { inputEl.focus(); } catch (e) {} }
     function close() { convoMode = false; clearChoices(); panel.classList.remove("pw-va--open"); stop(); }
     fab.onclick = function () { panel.classList.contains("pw-va--open") ? close() : open(); };
     panel.querySelector(".pw-va__x").onclick = close;
