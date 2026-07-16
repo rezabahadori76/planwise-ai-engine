@@ -24,8 +24,14 @@ repo's `docs/BACKEND_CONTRACT.md`.
    `/opt/pw-ai/orch/orchestrator.js`, `systemctl restart pw-orchestrator`, then `GET /health`.
 2. **The executor stays read-only.** One `SELECT` per query; no semicolons, no `UNION`, no DDL/DML,
    no `SELECT INTO`; the only bound parameter is `@clientId` (per-client path). Never widen this.
-3. **Local models only.** Ollama on-prem (`qwen2.5-coder:14b`, embeddings `bge-m3`). **Never** use
-   `:cloud` models or "abliterated" variants. Classification calls run at temperature 0.
+3. **Models: the current setup is qwen on on-prem Ollama, configured ONLY via `.env`**
+   (`OLLAMA_URL`, `LLM_MODEL`, `PLANNER_MODEL`, `ANALYST_MODEL`, `EMBED_MODEL`) — never hardcode a model
+   or URL. Default policy for PHI/financial deployments: on-prem only — **never** `:cloud` tags, never
+   "abliterated" variants. Classification calls run at temperature 0. ALL provider traffic goes through
+   exactly two choke points — `generate()` and `embed()` — and a deployment that explicitly opts into a
+   hosted provider (e.g. OpenAI) swaps ONLY those two bodies (recipe: README → "Switching the LLM
+   provider"); never scatter provider-specific calls anywhere else, and re-run `POST /audit` after any
+   provider/model change.
 4. **Every promotion is human-gated**: candidate skills (`/skills/approve`), schema facts
    (`/schema/facts/approve`), regression cases (`/regression/add`). Agents propose; humans approve.
 5. **The regression set must stay green.** Golden Q→expected cases live at `SKILLS_DIR/regression.json`;

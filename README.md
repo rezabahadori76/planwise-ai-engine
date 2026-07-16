@@ -56,3 +56,63 @@ Every promotion (new skill, new fact, new regression case) is **human‑gated** 
 See `voice-engine/.env.example` and `voice-engine/DEPLOYMENT.md`. In short: stand up Ollama (on‑prem
 models only), the executor (read‑only DB login), the sandbox (separate host), then the orchestrator;
 seed `schema_facts.seed.json`; profile the client's data; smoke‑test; wire the CRM's `/ai/*` calls.
+
+## LLM provider — current setup: qwen on Ollama (all in `.env`)
+
+The engine runs **`qwen2.5-coder:14b` + `bge-m3` on an on‑prem Ollama server**, configured entirely in
+`.env` (`OLLAMA_URL`, `OLLAMA_TOKEN`, `LLM_MODEL`, `PLANNER_MODEL`, `ANALYST_MODEL`, `EMBED_MODEL`).
+**Keep it this way for PHI/financial deployments** — questions, schema, and result rows never leave the network.
+
+Every model call funnels through exactly **two functions** in `voice-engine/orchestrator.js`:
+`generate()` (completions) and `embed()` (embeddings). Nothing else in the engine knows what provider is behind them.
+
+**No‑code swaps:** point `OLLAMA_URL` at any other server that speaks the Ollama REST API
+(`/api/generate`, `/api/embeddings`) and/or change the model names in `.env` — bigger qwen, llama, etc.
+
+**Switching to OpenAI (or any OpenAI‑compatible endpoint — Azure OpenAI, vLLM, LiteLLM, …):**
+replace the bodies of those two functions with OpenAI calls; everything else stays untouched:
+
+```js
+const PROVIDER     = process.env.LLM_PROVIDER || "ollama";
+const OPENAI_BASE  = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
+const OPENAI_KEY   = process.env.OPENAI_API_KEY || "";
+const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
+const OPENAI_EMB   = process.env.OPENAI_EMBED_MODEL || "text-embedding-3-small";
+
+async function generate(prompt, opts, model) {
+  if (PROVIDER !== "openai") { /* existing Ollama body */ }
+  const r = await fetch(OPENAI_BASE + "/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + OPENAI_KEY },
+    body: JSON.stringify({
+      model: model || OPENAI_MODEL,
+      temperature: (opts && opts.temperature) || 0,          // the engine relies on temp-0 classification
+      max_tokens: (opts && opts.num_predict) || 256,         // num_predict maps to max_tokens
+      messages: [{ role: "user", content: prompt }]
+    })
+  });
+  const d = await r.json();
+  return ((d.choices && d.choices[0] && d.choices[0].message.content) || "").trim();
+}
+
+async function embed(text) {
+  if (PROVIDER !== "openai") { /* existing Ollama body */ }
+  const r = await fetch(OPENAI_BASE + "/embeddings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + OPENAI_KEY },
+    body: JSON.stringify({ model: OPENAI_EMB, input: text })
+  });
+  const d = await r.json();
+  return (d.data && d.data[0] && d.data[0].embedding) || [];
+}
+```
+
+Then set the commented `OPENAI_*` variables from `.env.example` in the real `.env`, and mind three things:
+
+1. **Data leaves the premises.** Client rows, schema, and questions go to the provider — get explicit
+   sign‑off before doing this with PHI/financial data (it's why the default is on‑prem).
+2. **Re‑index and re‑audit.** The embedding space changes (re‑run the indexer), and the prompts are tuned
+   for qwen — run `POST /audit` and compare the regression pass count before trusting it.
+3. **Cost/latency.** One user question = several model calls (routing, skills check, agent steps,
+   verification). Budget accordingly; a cheaper model for `LLM_MODEL` (routing) and a stronger one for
+   `PLANNER_MODEL`/`ANALYST_MODEL` is a sensible split — the env already supports per‑role models.
