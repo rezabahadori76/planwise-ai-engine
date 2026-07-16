@@ -5,6 +5,11 @@
     "fact": "JOIN webClients to Billing_History on Billing_History.Client_ID = webClients.ID. webClients has NO Client_ID column (its primary key is ID); Billing_History.Client_ID is the foreign key back to webClients.ID."
   },
   {
+    "id": "sf_seed_identifier",
+    "scope": "webClients",
+    "fact": "CLIENT IDENTIFIER: each client LOCATION is one webClients row keyed by a unique 5-digit ID (~28000-34000), shown in the app as '33824 - Name'. The SAME business name recurs as MANY rows with DIFFERENT IDs (multi-location chains, e.g. several Burger Kings); Name may embed the street address. ALWAYS identify/join/group/filter clients by webClients.ID (= Billing_History.Client_ID), NEVER by Name alone; if a name maps to several IDs, break out per location or ask which one, citing the 5-digit ID, and include that ID when naming a specific location. Pal_ClientNumber / Client_Account may hold an alternate account number."
+  },
+  {
     "id": "sf_seed_groupby",
     "scope": "join",
     "fact": "To break bills / payments / invoices down BY service type, status, state, city, or client type, JOIN Billing_History to webClients (Client_ID = ID) and GROUP BY the webClients dimension (Service_Type / Status / Client_State / Client_City / Client_Type). Billing_History.Bill_Service_Type and Bill_Amount are NULL — never group by or read them."

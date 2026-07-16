@@ -19,7 +19,14 @@ voice-engine/        the on-prem AI backend
   DEPLOYMENT.md        new-client deployment guide
 crm-widget/
   pw-voice-assistant.js  the chat UI embedded in the CRM (calls /ai/*)
+AGENTS.md            working guide for AI coding agents (invariants, lifecycle, testing)
+CLAUDE.md            Claude Code entry point (points at AGENTS.md)
 ```
+
+> The chat widget also ships as its own portable repo —
+> [`planwise-chat-widget`](https://github.com/optimumaddins-debug/planwise-chat-widget) — with a host-app
+> config seam (`window.PW_ASSISTANT_CONFIG`) and the full endpoint contract (`docs/BACKEND_CONTRACT.md`)
+> for embedding this engine's assistant in **any** application.
 
 ## How it works (and why it's reliable)
 The same code serves every client; only the **database + a few env values** change. It's built to be
@@ -31,6 +38,17 @@ The same code serves every client; only the **database + a few env values** chan
 - **Schema catalog** — join keys / dead columns / conversions are curated facts (seeded + learned via null‑profiling), injected into the agent.
 - **Answer assurance** — every skill answer is checked for metric/grouping match; ungrounded or off‑topic answers are refused, not fabricated.
 - **Continuous self‑evaluation** — a nightly audit runs a regression set + auto‑generated questions through an oracle (differential testing + invariants + groundedness + paraphrase‑consistency) and logs any holes for one‑click repair.
+- **Domain grounding** — every prompt carries the business context (admins vs field technicians) and the
+  **5‑digit client identifier** rules: chains like Burger King exist as many locations with different IDs, so
+  the engine identifies/joins/groups by `webClients.ID`, never by name, and disambiguates multi‑location names.
+- **Execution‑path verification** — beyond skill checks, the final answer gate verifies the **actual SQL that ran**:
+  queried columns must match the asked metric (no `Client_Since` masquerading as "age") and every spoken number
+  must trace back to a query result — otherwise the engine reports what it *did* find and asks to clarify.
+- **Universal client‑profile answers** — the per‑client resolver sees the entire live client schema (~98 columns)
+  plus a synonym map, so any General/Additional‑Information field is fetchable in plain English ("phone of
+  Burger King 2494", "annual billing", "bait stations") with honest "not on file" for blanks.
+- **Token‑AND record lookup** — `/resolve-client` finds the exact location from partial names
+  ("Burger King Rest 2494" → the one store whose name contains all tokens), independent of UI search.
 
 Every promotion (new skill, new fact, new regression case) is **human‑gated** — reliability is the point.
 

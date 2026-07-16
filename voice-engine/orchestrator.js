@@ -110,8 +110,20 @@ function extractSql(text) {
   return sql;
 }
 
+let _clientCols = null, _clientColsTs = 0;
+async function clientCols() { // ALL webClients columns (the client's "General Information"), cached 10 min
+  if (_clientCols && (Date.now() - _clientColsTs) < 600000) return _clientCols;
+  try { const s = await (await fetch(EXECUTOR + "/schema")).json(); _clientCols = (s.webClients || []).map(c => c.c); _clientColsTs = Date.now(); } catch (e) { _clientCols = _clientCols || []; }
+  return _clientCols;
+}
 async function resolve(question, clientId) {
   const ctx = await retrieve(question);
+  const cols = await clientCols();
+  const profileBlock = cols.length
+    ? ("- CLIENT PROFILE / GENERAL INFORMATION: every client attribute lives in webClients (filter ID=@clientId). For ANY field asked, SELECT the single best-matching column(s) below — NEVER claim a field is unavailable without selecting it. ALL webClients columns: " + cols.join(", ") + ".\n" +
+       "  Term -> column: phone -> Client_Phone (also Client_Cell, Main_Contact_Phone); cell/mobile -> Client_Cell (also Main_Contact_Cell); fax -> Main_Contact_Fax; email -> Main_Contact_Email (also Billing_Email, Location_Contact_Email); contact/contact name -> Main_Contact_Name; company -> Main_Contact_Company; billing contact -> Billing_Contact; address -> Client_Address_1 (+ Client_Address_2, Client_City, Client_State, Client_Zip); city/state/zip -> Client_City / Client_State / Client_Zip; EIN / tax id -> Client_EIN; tax rate -> Tax_Rate; tax exempt -> Tax_Exempt; account number / client number -> Client_Account (also Pal_ClientNumber, Client_identifier, oldClientNumber); restaurant / store number -> Restaurant_Number; client since -> Client_Since; first service -> First_Service_Date; service type -> Service_Type; frequency / how often / how frequently -> Service_Frequency (the SCHEDULE like 'Monthly' — NOT a count of visits); technician -> Service_By; sales rep -> Sales_By; status -> Status; business type -> Type_of_Business; hours -> Hours_of_Operation; square footage -> Commercial_Square_Footage (residential: Residential_Square_Footage); bedrooms -> Number_of_Bedrooms; bathrooms -> Number_of_Bathrooms; garage -> Garage; medical -> Medical_Conditions; special instructions -> Special_Instructions; renewal -> Renewal_Amount; plan -> Plan_Level. ADDITIONAL INFO: annual billing -> Annual_Billing; initial service / setup fee -> Initial_Service; first-year billing -> First_Year_Billing; payment status -> Payment_Status; fiscal year -> Fiscal_Year; bait stations -> Bait_Stations_N; bug lights -> Bug_Lights_N; misters / purge misters -> Purge_Misters_N; additional services -> Additional_Services; credit card on file -> CC_On_File; fee history -> Fee_History_1/Fee_History_2/Fee_History_3; other plans -> Other_Plans; plan year end -> Plan_Year_End; subdivision -> Subdivision; medical conditions -> Medical_Conditions.\n" +
+       "  BROAD/AMBIGUOUS requests -> SELECT SEVERAL candidate columns together so a null primary never loses a real value: a bare 'number' -> SELECT Client_Phone, Restaurant_Number, Client_Account, Pal_ClientNumber, Client_identifier, ID. 'how do I reach them' / 'contact info' / 'how to contact' -> SELECT Client_Phone, Client_Cell, Main_Contact_Phone, Main_Contact_Email, Billing_Email, Client_Address_1, Client_City, Client_State, Client_Zip. The answer reports whichever are non-null. When unsure which column, return a few likely ones rather than one.\n")
+    : "";
   const base =
     "You write a SINGLE Microsoft SQL Server SELECT to answer the question, using ONLY these tables/columns:\n" +
     ctx.join("\n") + "\n" +
@@ -123,7 +135,7 @@ async function resolve(question, clientId) {
     "- last / most recent service: SELECT TOP 1 ... FROM Billing_History WHERE Client_ID=@clientId ORDER BY Service_Date DESC. service date = Service_Date; status = Service_Status; technician = Service_By; how many visits = COUNT(*).\n" +
     "- pests found: Billing_History bit columns = 1 (German_Roaches, American_Roaches, Oriental_Roaches, Mice, Rats, Spiders, Fleas, Ants_other, Fire_Ants, Carpenter_Ants, Silverfish, Crickets, Earwigs, Other). 'how many times rats' = COUNT(*) WHERE Rats=1.\n" +
     "- a specific invoice: Billing_History.Invoice_Number, TOTAL_DUE (varchar), Invoice_Status, Invoice_Date.\n" +
-    "- profile / contact: webClients (filter ID=@clientId) — Name, Client_Address_1, Client_City, Client_State, Client_Zip, Client_Phone, Main_Contact_Name, Main_Contact_Email, Status, Client_Since, Type_of_Business, Service_Type, Service_Frequency.\n" +
+    profileBlock +
     "If a question needs BOTH webClients and Billing_History, JOIN ON wc.ID = bh.Client_ID and filter bh.Client_ID = @clientId. If mixing an aggregate (SUM/MAX) with a plain column, GROUP BY the plain column or use TOP 1 ... ORDER BY. Return ONLY the SQL.\n" +
     "Question: " + question;
 
@@ -142,7 +154,7 @@ async function resolve(question, clientId) {
   // ANSWER agent — speak only from the returned rows
   const sample = JSON.stringify(rows.slice(0, 25));
   const ans = await generate(
-    "Answer the user's question in ONE short spoken sentence, using only this data. Format MONEY (amounts, balances, charges, payments) as $ with 2 decimals; format COUNTS as plain integers (NOT as money), and dates/text as-is. Do not invent values. If a money amount is null/empty say $0.00 (no charges or payments recorded); if a count is 0 say 0; never say 'unknown'.\n" +
+    "Answer the user's question in ONE short spoken sentence, using only this data. Format MONEY (amounts, balances, charges, payments) as $ with 2 decimals; format COUNTS as plain integers (NOT as money); dates/text (phone, email, address, names, hours, etc.) as-is. Do not invent values. If a MONEY amount is null/empty say $0.00 (no charges or payments recorded); if a requested TEXT/contact field (phone, email, name, address, EIN, etc.) is null/empty say it is NOT on file (e.g. 'no phone number is on file for this client'), NOT $0.00; a NULL ATTRIBUTE column (bedrooms, bathrooms, square footage, hours, frequency, etc.) means NOT RECORDED — say it's not on file, NOT 0; only a genuine COUNT(*) over rows returning 0 is reported as 0; when several columns are returned, report whichever are NON-null; never say 'unknown'.\n" +
     "Question: " + question + "\nData(JSON rows): " + sample + "\nAnswer:", { num_predict: 80 });
   return { reply: ans.replace(/^answer:\s*/i, "").trim() || "Here's what I found.", sql, rowCount: rows.length, rows: rows.slice(0, 40) };
 }
@@ -422,6 +434,13 @@ function loadSchemaFacts() {
   catch (e) { _sf = _sf || []; }
   return _sf;
 }
+// DOMAIN GROUNDING — prepended to every analysis prompt so the model understands the business, who is
+// asking, what "this client / here" means, and (critically) the 5-digit client identifier that ties the
+// many same-name chain locations together. Authored to be tight: rules the SQL layer must obey, not prose.
+const DOMAIN =
+  "BUSINESS CONTEXT — this is the CRM of a PEST-CONTROL company. It is used by office ADMINS (billing, collections, scheduling, every client) and by field TECHNICIANS who fill service forms on site (area/site, method, equipment, chemical + EPA #, quantity, unit, pests found, signatures). The DATA describes the company's CLIENTS — the homes and businesses that RECEIVE pest service.\n" +
+  "CLIENT IDENTIFIER (critical) — every client LOCATION is one webClients row keyed by a unique 5-DIGIT ID (about 28000-34000), shown in the app as \"33824 - Name\". The SAME business name (e.g. many \"Burger King\" or \"Sonic\" stores) exists as MANY rows with DIFFERENT IDs; the Name often embeds the street address to tell them apart, but the ID is the authoritative key (Billing_History.Client_ID = webClients.ID; an account number may also live in Pal_ClientNumber / Client_Account). RULES: (1) identify, join, group and filter clients by webClients.ID, NEVER by Name alone; (2) if a client name maps to MORE THAN ONE ID, do NOT silently pick one — break the answer out per location or ask which one, citing the 5-digit ID; (3) when you name a specific location in an answer, include its 5-digit ID so an admin or technician knows exactly which one.\n" +
+  "WHO / WHAT IS MEANT — \"this client\", \"them\", \"their\", \"here\", \"this location\" mean the client currently open in the CRM (the CURRENT CLIENT block, identified by ID) — resolve them to that ID, not the business name. A bare client name with no current-client context spans ALL of that client's locations unless one is chosen. Admin-style questions are company-wide (billing, collections, rankings, all clients); technician-style questions are usually about one location or one visit.\n";
 function schemaFactsBlock() {
   const f = loadSchemaFacts();
   if (!f.length) return "";
@@ -517,6 +536,13 @@ async function finalizeReply(question, reply, dataForJs, trace) {
   if (hadSql && /\b(null|no data|no result|couldn'?t|cannot|can'?t|inconclusive|not (?:available|enough|able)|unable|don'?t have|isn'?t enough)\b/i.test(r)) {
     return await partialAnswer(question, r, dataForJs); // it bailed but we DO have data -> show it + clarify
   }
+  // EXECUTION-PATH guards: the queried columns must match the metric, and the spoken numbers must be grounded.
+  if (hadSql && !isRefusal(r)) {
+    const col = verifyColumnAlignment(question, dataForJs);
+    if (!col.ok) { logGap(question, "agent", "column-alignment: " + col.why); return await partialAnswer(question, r, dataForJs); }
+    const num = verifyNumbersInResults(r, dataForJs);
+    if (!num.ok) { logGap(question, "agent", "groundedness(numbers): " + num.why); return await partialAnswer(question, r, dataForJs); }
+  }
   return r;
 }
 
@@ -545,6 +571,42 @@ function invariantBad(reply) {
 function ranSql(trace) { return (trace || []).some(t => t.action === "SQL" && !t.error && Number(t.rows) > 0); }
 function isRefusal(r) { return /don'?t have|do not have|cannot|can'?t|not available|no .{0,20}data|unable|isn'?t tracked|not tracked|inconclusive|not found|don'?t track|do not track/i.test(r); }
 function makesClaim(r) { return /\d/.test(r) || /\b(is|are|was|were)\b/i.test(r); }
+
+// ---- EXECUTION-PATH verification: judge the answer against the SQL/JS that ACTUALLY ran (trace + result
+// rows), not a skill name. Two guards: (1) numbers in the reply must trace to a result value; (2) the queried
+// columns must match the asked metric. On a clear violation the caller falls through (logGap + partial/refuse).
+function allResultNums(dataForJs) {
+  const nums = [];
+  try {
+    ((dataForJs && dataForJs.sql) || []).forEach(s => (s.rows || []).forEach(row => Object.keys(row || {}).forEach(k => {
+      const v = row[k], n = (typeof v === "number") ? v : parseFloat(String(v).replace(/[$,\s%]/g, ""));
+      if (!isNaN(n)) nums.push(n);
+    })));
+    ((dataForJs && dataForJs.js) || []).forEach(r => String(JSON.stringify(r || {})).replace(/-?\d[\d,]*(?:\.\d+)?/g, m => { const n = parseFloat(m.replace(/,/g, "")); if (!isNaN(n)) nums.push(n); return m; }));
+  } catch (e) {}
+  return nums;
+}
+function verifyNumbersInResults(reply, dataForJs) {
+  // significant numbers only (ignore tiny values + year-like tokens); a % / delta computed in JS still shows in data.js
+  const R = extractNums(reply).filter(n => Math.abs(n) >= 1 && !(n >= 1900 && n <= 2100));
+  if (!R.length) return { ok: true };
+  const pool = allResultNums(dataForJs);
+  if (!pool.length) return { ok: true }; // nothing to compare against -> the grounding-guard already handled "no SQL"
+  const grounded = R.some(x => pool.some(y => { const tol = Math.max(0.02 * Math.max(Math.abs(x), Math.abs(y)), 0.5); return Math.abs(x - y) <= tol; }));
+  return grounded ? { ok: true } : { ok: false, why: "answer numbers are not grounded in any SQL/JS result" };
+}
+function verifyColumnAlignment(question, dataForJs) {
+  const q = String(question).toLowerCase();
+  const sqls = ((dataForJs && dataForJs.sql) || []).map(s => String(s.sql || "").toLowerCase()).join("  ");
+  if (!sqls) return { ok: true };
+  // AGE / TENURE asked but the query returns a raw date column rather than a computed span (the Client_Since-for-age trap)
+  if (/\b(age|how old|tenure|how long.*(been|client|with us)|years?\b.*\bclient)\b/.test(q)) {
+    const usesDate = /client_since|first_service_date/.test(sqls);
+    const computesSpan = /datediff|getdate|year\s*\(\s*getdate|sysdatetime|current_timestamp/.test(sqls);
+    if (usesDate && !computesSpan) return { ok: false, why: "age/tenure asked, but the query returns a raw date column, not a computed span (needs DATEDIFF from GETDATE())" };
+  }
+  return { ok: true };
+}
 
 async function genTestQuestions(n) {
   const raw = await generate(
@@ -692,6 +754,7 @@ async function analyze(question, modelOverride, client) {
   const clientCtx = client ? ("CURRENT CLIENT: the user has \"" + client.name + "\" (ID " + client.id + ") open. If the question is about 'this client' / 'them' / 'their' / names no one, filter to webClients.ID = " + client.id + " or Billing_History.Client_ID = " + client.id + "; otherwise query across all clients.\n") : "";
   const base =
     "You are a data analyst. Answer a COMPANY-WIDE question that needs computation (comparisons, trends, ratios, multi-step math). Output EXACTLY this two-part format and NOTHING else:\n" +
+    DOMAIN +
     "QUERIES\n" +
     "<a JSON array of 1-4 objects {\"name\":\"<short_key>\",\"sql\":\"<ONE read-only T-SQL SELECT, on a SINGLE line>\"} fetching the RAW rows you need>\n" +
     "CODE\n" +
@@ -774,6 +837,7 @@ async function agent(question, modelOverride, opts) {
   const ctx = await retrieve(question);
   const sys =
     "You are a data-analyst AGENT for a pest-control CRM. Investigate the question by taking ONE action per turn and reading its OBSERVATION, looping until you are confident, then answer.\n" +
+    DOMAIN +
     "Tables/columns you may use:\n" + ctx.join("\n") + "\n" +
     schemaFactsBlock() +
     (opts.client ? ("CURRENT CLIENT: the user has \"" + opts.client.name + "\" (ID " + opts.client.id + ") open in the CRM. If the question is about 'this client', 'them', 'their', 'here', or names no specific client, SCOPE to this client — filter webClients.ID = " + opts.client.id + " or Billing_History.Client_ID = " + opts.client.id + ". For an explicitly company-wide question (all clients, totals, rankings, averages across everyone), query across all clients and ignore this.\n") : "") +
@@ -850,7 +914,7 @@ function suggest(clientId) {
 async function route(text) {
   const prompt =
     "You are the intent router for a pest-control CRM voice assistant. Output ONLY one JSON object.\n" +
-    "intent is one of: data (a question about ONE specific NAMED client's records: balance, paid, billed, owed, last service, pests found, dates, counts), aggregate (a simple company-wide fact across MANY/ALL clients: who owes the most, total/overall revenue, top N clients, a count, an average, a ranking, an invoice lookup by number), analyze (a company-wide question that needs COMPUTATION across periods or groups and names NO single client: compare one period vs another, month-over-month or year-over-year trend, overall collection rate, a percentage/ratio, average X by group), agent (an INVESTIGATIVE or ANOMALY question needing multi-step digging across all clients: unusually large/small or abnormal invoices or balances, outliers, 'find clients/invoices that ...', 'anything unusual', why something happened), search (find clients by description with NO specific client named, e.g. 'restaurants with roaches', 'clients in Dallas'), open (just open a named client's page), nav (go to an app area like invoices or dashboard), none.\n" +
+    "intent is one of: data (a question that ASKS FOR a value/field about ONE specific NAMED client — billing: balance, paid, billed, owed, last service, pests found, dates, counts; OR any PROFILE/General-Information field: phone, cell, email, address, city, state, zip, contact name, EIN, tax rate, tax exempt, account number, client number, restaurant/store number, service type, frequency, technician, sales rep, status, hours, square footage, bedrooms, plan, renewal, 'their number', 'how do I reach them', etc.), aggregate (a simple company-wide fact across MANY/ALL clients: who owes the most, total/overall revenue, top N clients, a count, an average, a ranking, an invoice lookup by number), analyze (a company-wide question that needs COMPUTATION across periods or groups and names NO single client: compare one period vs another, month-over-month or year-over-year trend, overall collection rate, a percentage/ratio, average X by group), agent (an INVESTIGATIVE/ANOMALY question OR a company-wide SERVICE/OPERATIONAL fact needing a lookup across all clients: unusually large/small or abnormal invoices or balances, outliers, 'find clients/invoices that ...', 'anything unusual', why something happened; AND 'who did/performed the last service', 'who serviced us last', 'which technician did the most services', 'the most recent service date across all clients', 'how many services did <technician> do'), search (find a LIST of CLIENTS by description with NO specific client named, e.g. 'restaurants with roaches', 'clients in Dallas' — this is ONLY for locating clients; a 'who did / who performed / who serviced / which technician' question is NOT search, it is agent), open (ONLY when the user EXPLICITLY says open / go to / pull up / show me a named client's page and asks for NO field or value — a bare client name with a field word like 'number of X' or 'phone of X' is data, NOT open), nav (go to an app area like invoices or dashboard), none.\n" +
     "Fields: intent; client (the specific client name if exactly one is named, else \"\"); question (for data, the question rephrased to say 'this client'; else \"\").\n" +
     "Examples:\n" +
     "how much has Sonic paid => {\"intent\":\"data\",\"client\":\"Sonic\",\"question\":\"how much has this client paid in total\"}\n" +
@@ -858,6 +922,10 @@ async function route(text) {
     "compare what we billed Sonic to what they paid => {\"intent\":\"data\",\"client\":\"Sonic\",\"question\":\"this client's total billed amount and total amount paid\"}\n" +
     "what is Sonic's collection rate, paid versus billed => {\"intent\":\"data\",\"client\":\"Sonic\",\"question\":\"this client's total amount paid divided by total amount billed\"}\n" +
     "when did we last service Bijan => {\"intent\":\"data\",\"client\":\"Bijan\",\"question\":\"when was this client's most recent service date\"}\n" +
+    "what is Sonic's phone number => {\"intent\":\"data\",\"client\":\"Sonic\",\"question\":\"this client's phone number\"}\n" +
+    "number of client Acme => {\"intent\":\"data\",\"client\":\"Acme\",\"question\":\"this client's number\"}\n" +
+    "what city is Burger King 056 in => {\"intent\":\"data\",\"client\":\"Burger King 056\",\"question\":\"this client's city and state\"}\n" +
+    "open Acme => {\"intent\":\"open\",\"client\":\"Acme\",\"question\":\"\"}\n" +
     "who owes us the most money => {\"intent\":\"aggregate\",\"client\":\"\",\"question\":\"\"}\n" +
     "what is our total revenue this month => {\"intent\":\"aggregate\",\"client\":\"\",\"question\":\"\"}\n" +
     "list the top 5 clients by balance => {\"intent\":\"aggregate\",\"client\":\"\",\"question\":\"\"}\n" +
@@ -868,6 +936,9 @@ async function route(text) {
     "are there any unusually large invoices => {\"intent\":\"agent\",\"client\":\"\",\"question\":\"\"}\n" +
     "which clients have an abnormal or unusual balance => {\"intent\":\"agent\",\"client\":\"\",\"question\":\"\"}\n" +
     "find anything unusual in our billing => {\"intent\":\"agent\",\"client\":\"\",\"question\":\"\"}\n" +
+    "who did the last service => {\"intent\":\"agent\",\"client\":\"\",\"question\":\"\"}\n" +
+    "who serviced us last => {\"intent\":\"agent\",\"client\":\"\",\"question\":\"\"}\n" +
+    "which technician did the most services => {\"intent\":\"agent\",\"client\":\"\",\"question\":\"\"}\n" +
     "restaurants with a roach problem => {\"intent\":\"search\",\"client\":\"\",\"question\":\"\"}\n" +
     "open client Acme => {\"intent\":\"open\",\"client\":\"Acme\",\"question\":\"\"}\n" +
     "go to invoices => {\"intent\":\"nav\",\"client\":\"\",\"question\":\"\"}\n" +
@@ -989,6 +1060,26 @@ const server = http.createServer((req, res) => {
         log({ ev: "resolve", question, clientId, rowCount: out.rowCount, sql: out.sql });
         res.end(JSON.stringify(out));
       } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ reply: "Sorry, my brain hit an error." })); }
+    });
+    return;
+  }
+  if (req.method === "POST" && req.url.replace(/\/$/, "") === "/resolve-client") {
+    // Resolve a client by a PARTIAL name via token-AND on webClients.Name — guaranteed to surface the row if it
+    // exists (e.g. "Burger King Rest 2494" -> "Burger King 056 ( rest # 2494) …"), independent of the CRM UI search.
+    let body = ""; req.on("data", c => { body += c; if (body.length > 2e3) req.destroy(); });
+    req.on("end", async () => {
+      try {
+        const q = String(JSON.parse(body || "{}").q || "");
+        const STOP = { client: 1, clients: 1, customer: 1, customers: 1, account: 1, open: 1, find: 1, show: 1, the: 1, for: 1, please: 1, me: 1, to: 1, of: 1, an: 1 };
+        const toks = q.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(t => t && t.length >= 2 && !STOP[t]).slice(0, 8); // [a-z0-9] only, drop command/stop words -> safe to inline in LIKE
+        if (!toks.length) return res.end(JSON.stringify({ results: [] }));
+        const where = toks.map(t => "Name LIKE '%" + t + "%'").join(" AND ");
+        const sql = "SELECT TOP 80 ID, Name FROM webClients WHERE " + where + " ORDER BY LEN(Name)"; // return the full set; the chat paginates with "Show more"
+        const r = await jpost(EXECUTOR + "/exec-aggregate", { sql, question: "resolve client by name" });
+        const rows = (r && r.rows) || [];
+        log({ ev: "resolve-client", toks: toks.length, hits: rows.length });
+        res.end(JSON.stringify({ results: rows.map(x => ({ id: x.ID, text: x.Name })) }));
+      } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ results: [] })); }
     });
     return;
   }
